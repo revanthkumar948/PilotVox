@@ -14,8 +14,9 @@ class Settings:
         "true",
         "yes",
     }
+    sqlite_path: str = os.getenv("SQLITE_PATH", "database/agent_memory.sqlite")
     action_timeout_ms: int = 10000
-    max_read_chars: int = 4000
+    max_read_chars: int = 3000
 
 
 settings = Settings()

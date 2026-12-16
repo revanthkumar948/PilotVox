@@ -19,10 +19,30 @@ class BrowserController:
         self._browser: Optional[Browser] = None
         self._page: Optional[Page] = None
 
-    def open_browser(self) -> str:
-        if self._page is not None and not self._page.is_closed():
-            return f"Browser already open. Current URL: {self._page.url} | Title: {self._page.title()}"
+    def _reset_state(self) -> None:
+        for obj, method in (
+            (self._browser, "close"),
+            (self._playwright, "stop"),
+        ):
+            if obj is not None:
+                try:
+                    getattr(obj, method)()
+                except Exception:
+                    pass
+        self._browser = None
+        self._playwright = None
+        self._page = None
 
+    def open_browser(self) -> str:
+        if self._page is not None:
+            try:
+                if not self._page.is_closed():
+                    title = self._page.title()
+                    return f"Browser already open. Current URL: {self._page.url} | Title: {title}"
+            except Exception:
+                self._reset_state()
+
+        self._reset_state()
         self._playwright = sync_playwright().start()
         self._browser = self._playwright.chromium.launch(headless=self.headless)
         context = self._browser.new_context(viewport={"width": 1280, "height": 800})
@@ -106,13 +126,7 @@ class BrowserController:
             return f"Failed to scroll {direction}: {exc}"
 
     def close(self) -> None:
-        if self._browser is not None:
-            self._browser.close()
-            self._browser = None
-        if self._playwright is not None:
-            self._playwright.stop()
-            self._playwright = None
-        self._page = None
+        self._reset_state()
 
 
 browser_controller = BrowserController()

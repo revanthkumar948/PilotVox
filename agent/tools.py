@@ -18,7 +18,7 @@ def open_url(url: str) -> str:
 @tool
 def search_web(query: str) -> str:
     """Search the web for a query and return the search results page summary."""
-    search_url = f"https://duckduckgo.com/?q={quote_plus(query)}"
+    search_url = f"https://duckduckgo.com/html/?q={quote_plus(query)}"
     nav_status = browser_controller.goto(search_url)
     page_summary = browser_controller.read_page(max_chars=2500)
     return f"{nav_status}\n\n{page_summary}"

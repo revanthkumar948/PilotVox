@@ -1,69 +1,79 @@
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from agent.llm import get_tool_enabled_llm
-from agent.tools import BROWSER_TOOLS
+import uuid
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from agent.graph import build_browser_graph, extract_latest_agent_reply
 from automation.browser import browser_controller
-
-SYSTEM_PROMPT = """You are a general-purpose browser assistant.
-Use the provided browser tools dynamically to inspect websites, search for information,
-navigate pages, and extract accurate details.
-Never claim an action succeeded unless the tool output confirms it.
-Do not perform purchases, payments, form submissions, or account actions—only inspect and gather information in this prototype."""
-
-
-def _extract_text(response: AIMessage) -> str:
-    if isinstance(response.content, str):
-        return response.content
-    if isinstance(response.content, list):
-        parts = []
-        for block in response.content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                parts.append(block.get("text", ""))
-            elif isinstance(block, str):
-                parts.append(block)
-        return "\n".join(p for p in parts if p).strip()
-    return str(response.content)
+from database.storage import get_sqlite_checkpointer
+from langchain_google_genai.chat_models import GoogleRateLimitError
 
 
 def run_agent() -> None:
-    model_with_tools = get_tool_enabled_llm()
-    tools_by_name = {t.name: t for t in BROWSER_TOOLS}
-    chat_history = [SystemMessage(content=SYSTEM_PROMPT)]
+    checkpointer, conn = get_sqlite_checkpointer()
+    app = build_browser_graph(checkpointer=checkpointer)
+    thread_id = "default_session"
 
-    print("Browser Agent (Blocks 1 & 2) ready. Type 'exit' to quit.\n")
+    print("PilotVox (Block 3: LangGraph + SQLite) ready.")
+    print("Commands: 'exit' to quit | '/new' to start a fresh conversation thread.\n")
+
     try:
         while True:
-            user_input = input("You: ").strip()
+            user_input = input(f"[{thread_id}] You: ").strip()
             if not user_input:
                 continue
             if user_input.lower() in {"exit", "quit"}:
                 break
+            if user_input.lower() == "/new":
+                thread_id = f"session_{uuid.uuid4().hex[:8]}"
+                print(f"Started new thread: {thread_id}\n")
+                continue
 
-            chat_history.append(HumanMessage(content=user_input))
+            config = {"configurable": {"thread_id": thread_id}}
+            existing_snapshot = app.get_state(config)
+            prior_goal = (
+                existing_snapshot.values.get("current_goal", "")
+                if existing_snapshot and existing_snapshot.values
+                else ""
+            )
 
-            while True:
-                response: AIMessage = model_with_tools.invoke(chat_history)
-                chat_history.append(response)
+            seen_msg_count = (
+                len(existing_snapshot.values.get("messages", []))
+                if existing_snapshot and existing_snapshot.values
+                else 0
+            )
 
-                if not response.tool_calls:
-                    print(f"\nAgent: {_extract_text(response)}\n")
-                    break
+            # Stream updates so you see tool executions live
+            try:
+                for event in app.stream(
+                    {
+                        "messages": [HumanMessage(content=user_input)],
+                        "current_goal": prior_goal or user_input,
+                    },
+                    config=config,
+                    stream_mode="updates",
+                ):
+                    for node_name, node_update in event.items():
+                        if node_name == "tools":
+                            for m in node_update.get("messages", []):
+                                if isinstance(m, ToolMessage):
+                                    print(f"  [Tool Result] {m.name} -> {str(m.content)[:140].replace(chr(10), ' ')}")
+                        elif node_name == "planner":
+                            for m in node_update.get("messages", []):
+                                if isinstance(m, AIMessage) and m.tool_calls:
+                                    for call in m.tool_calls:
+                                        print(f"  [Planner -> Tool] {call['name']}({call['args']})")
+            except GoogleRateLimitError as exc:
+                print(f"\n[Quota Limit] {exc}\n")
+                continue
 
-                for call in response.tool_calls:
-                    tool_name = call["name"]
-                    tool_args = call["args"]
-                    print(f"  [Tool] {tool_name}({tool_args})")
-                    selected_tool = tools_by_name.get(tool_name)
-                    if selected_tool is None:
-                        observation = f"Error: Unknown tool '{tool_name}'"
-                    else:
-                        observation = selected_tool.invoke(tool_args)
-
-                    chat_history.append(
-                        ToolMessage(content=str(observation), tool_call_id=call["id"])
-                    )
+            final_snapshot = app.get_state(config)
+            if final_snapshot and final_snapshot.values:
+                new_msgs = final_snapshot.values.get("messages", [])[seen_msg_count:]
+                _ = new_msgs  # kept for clarity
+                reply = extract_latest_agent_reply(final_snapshot.values)
+                print(f"\nAgent: {reply}\n")
     finally:
         browser_controller.close()
-        print("Browser closed cleanly.")
+        conn.close()
+        print("Browser and SQLite connection closed cleanly.")
 
 
 if __name__ == "__main__":
